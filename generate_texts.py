@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Generate 10K natural conversational texts per language for OmniVoice.
+"""Generate natural conversational texts per language for OmniVoice.
 
 Generates texts for: ja, zh, th, es, it, de, fr, ru, tr
 Each language gets 10K unique texts with OmniVoice-format voice instructions.
+Results are written to output/<lang>_texts.json (or <lang>_clone_texts.json
+with --clone).
 
 Based on DailyDialog patterns:
 - Real everyday scenarios with emotional arcs
@@ -14,8 +16,12 @@ Usage:
     export DEEPSEEK_API_KEY="sk-..."
     python generate_texts.py --lang ja
     python generate_texts.py --lang all
+    python generate_texts.py --lang ja --exclude-dir /path/to/other/texts
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
 import json
 import os
@@ -28,14 +34,27 @@ from pathlib import Path
 from openai import AsyncOpenAI
 
 OUTPUT_DIR = Path(__file__).parent / "output"
-TOTAL = 10_000
+TOTAL = 10_000  # target number of texts per language
 MAX_CONCURRENT = 50
 MAX_RETRIES = 5
-PER_CALL = 10
+PER_CALL = 10  # utterances requested per API call
 MODEL = "deepseek-chat"
 BASE_URL = "https://api.deepseek.com"
+TEMPERATURE = 1.0
+MAX_TOKENS_PER_TEXT = 150
 MIN_CHARS = 30
 MAX_CHARS = 150
+SEED = 42
+OVERSAMPLE_FACTOR = 1.3  # extra calls to compensate for filtered/duplicate lines
+SAVE_EVERY = 50  # write partial results every N completed calls
+MAX_FILL_PASSES = 20  # extra passes to top up a language that came up short
+
+# Quote characters stripped from both ends of each generated line.
+STRIP_CHARS = ["「", "」", "『", "』", "«", "»", "‹", "›", "\u201c", "\u201d", "\u2018", "\u2019"]
+
+# OmniVoice voice design attributes
+GENDERS = ["male", "female"]
+AGES = ["young", "middle-aged", "elderly"]
 
 LANGUAGES = {
     "ja": {"name": "Japanese", "native": "日本語"},
@@ -51,6 +70,7 @@ LANGUAGES = {
 
 
 def log(msg: str) -> None:
+    """Print a timestamped message."""
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
 
@@ -201,12 +221,8 @@ SCENARIOS = [
      "emotion": "surprised", "instruct_opts": ["high pitch"]},
 ]
 
-# OmniVoice voice design attributes
-GENDERS = ["male", "female"]
-AGES = ["young", "middle-aged", "elderly"]
-
-
 def make_instruct(scenario: dict, rng: random.Random) -> str:
+    """Build a random voice instruction such as "female, young, high pitch"."""
     gender = rng.choice(GENDERS)
     age = rng.choice(AGES)
     pitch = rng.choice(scenario["instruct_opts"])
@@ -242,6 +258,7 @@ NON_VERBAL_TAGS = {
 
 
 def build_system_prompt(lang_code: str) -> str:
+    """Return the system prompt template for a language (keeps a {count} slot)."""
     lang = LANGUAGES[lang_code]
     return f"""You are a conversational speech writer creating natural spoken monologues in {lang['name']} ({lang['native']}).
 Generate realistic one-person speech — like someone talking on the phone, leaving a voice message, thinking out loud, or talking to a friend.
@@ -288,7 +305,15 @@ Critical rules:
 - {{count}} utterances please, all different content"""
 
 
-async def generate_batch(client, sem, lang_code, scenario, count, rng):
+async def generate_batch(
+    client: AsyncOpenAI,
+    sem: asyncio.Semaphore,
+    lang_code: str,
+    scenario: dict,
+    count: int,
+    rng: random.Random,
+) -> list[dict]:
+    """Request `count` utterances for one scenario; return [] if all retries fail."""
     system = build_system_prompt(lang_code)
     # Suggest relevant non-verbal tags for this emotion
     suggested_tags = NON_VERBAL_TAGS.get(scenario["emotion"], [])
@@ -310,23 +335,21 @@ async def generate_batch(client, sem, lang_code, scenario, count, rng):
                         {"role": "system", "content": system.format(count=count)},
                         {"role": "user", "content": user_msg},
                     ],
-                    temperature=1.0,
-                    max_tokens=count * 150,
+                    temperature=TEMPERATURE,
+                    max_tokens=count * MAX_TOKENS_PER_TEXT,
                 )
             content = resp.choices[0].message.content.strip()
             results = []
             for line in content.split("\n"):
                 line = re.sub(r"^\d+[\.\)\:]\s*", "", line.strip())
                 line = line.strip('"').strip("'")
-                # Remove language-specific quotes
-                for q in ["「", "」", "『", "』", "«", "»", "‹", "›", """, """, "'", "'"]:
+                for q in STRIP_CHARS:
                     line = line.strip(q)
                 line = line.strip()
                 if line and MIN_CHARS <= len(line) <= MAX_CHARS:
-                    instruct = make_instruct(scenario, rng)
                     results.append({
                         "text": line,
-                        "instruct": instruct,
+                        "instruct": make_instruct(scenario, rng),
                         "emotion": scenario["emotion"],
                     })
             return results
@@ -336,36 +359,50 @@ async def generate_batch(client, sem, lang_code, scenario, count, rng):
             else:
                 log(f"  Batch failed: {e}")
                 return []
+    return []
 
 
-async def generate_for_language(lang_code: str, suffix: str = "") -> None:
+def load_texts(directory: Path) -> set[str]:
+    """Collect the "text" field of every entry in the *.json files of a directory."""
+    texts: set[str] = set()
+    for path in directory.glob("*.json"):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for entry in json.load(fh):
+                    texts.add(entry.get("text", ""))
+        except Exception:
+            # Skip files that are unreadable or not a list of entries.
+            pass
+    return texts
+
+
+def save(path: Path, entries: list[dict]) -> None:
+    """Write entries to a JSON file."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(entries, f, indent=2, ensure_ascii=False)
+
+
+async def generate_for_language(
+    lang_code: str, suffix: str = "", exclude_dirs: list[Path] | None = None
+) -> None:
+    """Generate texts for one language and merge them into its output file."""
     api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key:
-        print("ERROR: DEEPSEEK_API_KEY not set", file=sys.stderr)
+        print(
+            "ERROR: DEEPSEEK_API_KEY is not set. "
+            'Export it first, e.g. export DEEPSEEK_API_KEY="sk-..."',
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     output_file = OUTPUT_DIR / f"{lang_code}{suffix}_texts.json"
     prefix = f"{lang_code}_speaker" if not suffix else f"{lang_code}_clone"
 
     # Load all existing texts across all files to avoid duplicates
-    all_existing_texts = set()
-    # OmniVoice texts
-    for f in OUTPUT_DIR.glob("*.json"):
-        try:
-            with open(f, encoding="utf-8") as fh:
-                for e in json.load(fh):
-                    all_existing_texts.add(e.get("text", ""))
-        except Exception:
-            pass
-    # Irodori texts (must not overlap)
-    irodori_dir = Path("/mnt/aynur/synthetic_data/conversation-generator/output")
-    for f in irodori_dir.glob("*.json"):
-        try:
-            with open(f, encoding="utf-8") as fh:
-                for e in json.load(fh):
-                    all_existing_texts.add(e.get("text", ""))
-        except Exception:
-            pass
+    all_existing_texts = load_texts(OUTPUT_DIR)
+    # Texts from other directories that must not overlap with the new ones
+    for directory in exclude_dirs or []:
+        all_existing_texts |= load_texts(directory)
     log(f"[{lang_code}] Loaded {len(all_existing_texts)} existing texts to avoid duplicates")
 
     client = AsyncOpenAI(api_key=api_key, base_url=BASE_URL)
@@ -384,8 +421,8 @@ async def generate_for_language(lang_code: str, suffix: str = "") -> None:
 
     log(f"[{lang_code}] Generating {remaining} texts ({len(existing)} existing)...")
 
-    rng = random.Random(42 + hash(lang_code + suffix) + len(existing))
-    target_calls = int((remaining * 1.3) / PER_CALL) + 1
+    rng = random.Random(SEED + hash(lang_code + suffix) + len(existing))
+    target_calls = int((remaining * OVERSAMPLE_FACTOR) / PER_CALL) + 1
     tasks = [generate_batch(client, sem, lang_code, rng.choice(SCENARIOS), PER_CALL, rng)
              for _ in range(target_calls)]
 
@@ -403,61 +440,76 @@ async def generate_for_language(lang_code: str, suffix: str = "") -> None:
                 existing_texts.add(entry["text"])
         completed += 1
 
-        if completed % 50 == 0 or completed == len(tasks):
+        if completed % SAVE_EVERY == 0 or completed == len(tasks):
             merged = existing + all_new
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            with open(output_file, "w", encoding="utf-8") as f:
-                json.dump(merged, f, indent=2, ensure_ascii=False)
+            save(output_file, merged)
             log(f"[{lang_code}]   {completed}/{len(tasks)} calls — {len(merged)} total")
 
     merged = existing + all_new
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(merged, f, indent=2, ensure_ascii=False)
+    save(output_file, merged)
 
     log(f"[{lang_code}] Done — {len(merged)} entries")
     if len(merged) < TOTAL:
         log(f"[{lang_code}]   {TOTAL - len(merged)} short. Re-run to fill.")
 
 
-async def main() -> None:
-    args = sys.argv[1:]
+def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Generate conversational texts for OmniVoice.",
+    )
+    parser.add_argument(
+        "--lang",
+        help=f"language code ({', '.join(LANGUAGES)}) or 'all'",
+    )
+    parser.add_argument(
+        "--clone",
+        action="store_true",
+        help="write <lang>_clone_texts.json instead of <lang>_texts.json",
+    )
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="directory of *.json files whose texts must not be repeated "
+             "(may be given more than once)",
+    )
+    return parser.parse_args()
 
-    if "--lang" not in args:
-        print("Usage: python generate_texts.py --lang <code|all> [--clone]")
-        print(f"Languages: {', '.join(LANGUAGES.keys())}, all")
-        sys.exit(1)
 
-    lang_idx = args.index("--lang") + 1
-    lang_arg = args[lang_idx]
-    suffix = "_clone" if "--clone" in args else ""
-
-    if lang_arg == "all":
-        for lang_code in LANGUAGES:
-            await generate_for_language(lang_code, suffix)
-            # Re-run to fill if needed
-            for _ in range(20):
-                output_file = OUTPUT_DIR / f"{lang_code}{suffix}_texts.json"
-                if output_file.exists():
-                    with open(output_file) as f:
-                        count = len(json.load(f))
-                    if count >= TOTAL:
-                        break
-                await generate_for_language(lang_code, suffix)
-    else:
-        if lang_arg not in LANGUAGES:
-            print(f"Unknown language: {lang_arg}")
-            sys.exit(1)
-        await generate_for_language(lang_arg, suffix)
-        # Re-run to fill
-        for _ in range(20):
-            output_file = OUTPUT_DIR / f"{lang_arg}{suffix}_texts.json"
+async def run(lang_arg: str, suffix: str, exclude_dirs: list[Path] | None) -> None:
+    """Generate for the requested languages, re-running to fill any shortfall."""
+    lang_codes = list(LANGUAGES) if lang_arg == "all" else [lang_arg]
+    for lang_code in lang_codes:
+        await generate_for_language(lang_code, suffix, exclude_dirs)
+        for _ in range(MAX_FILL_PASSES):
+            output_file = OUTPUT_DIR / f"{lang_code}{suffix}_texts.json"
             if output_file.exists():
-                with open(output_file) as f:
+                with open(output_file, encoding="utf-8") as f:
                     count = len(json.load(f))
                 if count >= TOTAL:
                     break
-            await generate_for_language(lang_arg, suffix)
+            await generate_for_language(lang_code, suffix, exclude_dirs)
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.lang is None:
+        print("Usage: python generate_texts.py --lang <code|all> [--clone] [--exclude-dir PATH]")
+        print(f"Languages: {', '.join(LANGUAGES.keys())}, all")
+        sys.exit(1)
+
+    if args.lang != "all" and args.lang not in LANGUAGES:
+        print(f"Unknown language: {args.lang}")
+        sys.exit(1)
+
+    suffix = "_clone" if args.clone else ""
+    asyncio.run(run(args.lang, suffix, args.exclude_dir))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
