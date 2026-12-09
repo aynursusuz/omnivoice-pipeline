@@ -1,7 +1,1 @@
 openai>=1.40.0
-omnivoice
-torch>=2.8.0
-torchaudio>=2.8.0
-pyarrow>=23.0.0
-huggingface-hub>=0.34.0
-tqdm>=4.67.0
